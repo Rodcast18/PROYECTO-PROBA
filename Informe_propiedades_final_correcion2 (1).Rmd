@@ -1,0 +1,292 @@
+---
+title: "Comparación del precio anunciado de propiedades en Guanacaste, Puntarenas y Limón"
+author: "Monserrat Melendez Sandi, Rodrigo Castro Quesada, Everth Garcia Martinez, Timothy J. Ogilvie"
+date: "2026-11-28"
+output: html_document
+---
+
+## Importación y preparación de los datos
+
+```{r datos}
+archivo <- "Lotes_fincas_octubre_2026_guanacastelimon (1).csv"
+if (!file.exists(archivo)) {
+  archivo <- file.path("upload", archivo)
+}
+
+original <- read.csv(archivo, fileEncoding = "CP1252",
+                     na.strings = c("", "NA"), strip.white = TRUE)
+datos <- original
+precio_sin_espacios <- gsub("[[:space:]\u00A0]", "", datos$precio_dolares)
+datos$precio_dolares <- as.numeric(precio_sin_espacios)
+datos$provincia <- factor(datos$provincia, levels = c("Guanacaste", "Limón", "Puntarenas"))
+datos$tipo_propiedad <- factor(datos$tipo_propiedad)
+
+```
+
+## Revisión de datos faltantes y posibles inconsistencias
+
+Revisamos cuántos datos faltan, cuáles anuncios coinciden y en cuáles el área construida es igual o mayor que la del terreno.
+
+```{r auditoria_datos}
+
+campos <- datos[names(datos) != "consec"]
+repetidas <- duplicated(campos) | duplicated(campos, fromLast = TRUE)
+area_igual <- which(datos$area_construida_m2 == datos$area_terreno_m2)
+area_mayor <- which(datos$area_construida_m2 > datos$area_terreno_m2)
+conversiones <- sum(is.na(datos$precio_dolares) & !is.na(original$precio_dolares))
+auditoria <- data.frame(
+  revision = c("Registros", "Columnas", "Conversión de precio sin éxito",
+               "Filas duplicadas exactas", "IDs repetidos después de la primera aparición",
+               "Filas con coincidencia sin ID", "Área construida igual al terreno",
+               "Área construida mayor que el terreno", "Área construida igual a cero",
+               "Área construida negativa", "Precio o área de terreno no positivos"),
+  cantidad = c(nrow(datos), ncol(datos), conversiones, sum(duplicated(original)),
+               sum(duplicated(datos$consec)), sum(repetidas), length(area_igual),
+               length(area_mayor), sum(datos$area_construida_m2 == 0, na.rm = TRUE),
+               sum(datos$area_construida_m2 < 0, na.rm = TRUE),
+               sum(datos$precio_dolares <= 0 | datos$area_terreno_m2 <= 0, na.rm = TRUE)))
+faltantes <- data.frame(variable = names(datos), faltantes = colSums(is.na(datos)),
+                        porcentaje = 100 * colMeans(is.na(datos)), row.names = NULL)
+filas_marcadas <- sort(unique(c(which(repetidas), area_igual, area_mayor)))
+columnas_revision <- c("consec", "provincia", "precio_dolares",
+                       "area_terreno_m2", "area_construida_m2")
+filas_revision <- datos[filas_marcadas, columnas_revision]
+auditoria
+faltantes
+filas_revision
+```
+
+## Selección de los anuncios y resumen por provincia
+
+Se seleccionan los anuncios con los datos necesarios para el análisis y resumir los precios y tamaños de terreno por provincia.
+
+```{r descriptivos}
+muestra <- subset(datos, is.finite(precio_dolares) & precio_dolares > 0 &
+                    is.finite(area_terreno_m2) & area_terreno_m2 > 0 &
+                    !is.na(provincia) & !is.na(tipo_propiedad))
+muestra <- droplevels(muestra)
+stopifnot(nlevels(muestra$provincia) == 3)
+provincia <- muestra$provincia
+precio <- muestra$precio_dolares
+terreno <- muestra$area_terreno_m2
+
+resumen <- data.frame(
+  provincia = levels(provincia),
+  n = as.integer(table(provincia)),
+  media_usd = as.numeric(tapply(precio, provincia, mean)),
+  mediana_usd = as.numeric(tapply(precio, provincia, median)),
+  de_usd = as.numeric(tapply(precio, provincia, sd)),
+  q1_usd = as.numeric(tapply(precio, provincia, quantile, probs = 0.25)),
+  q3_usd = as.numeric(tapply(precio, provincia, quantile, probs = 0.75)),
+  maximo_usd = as.numeric(tapply(precio, provincia, max)),
+  mediana_terreno_m2 = as.numeric(tapply(terreno, provincia, median)),
+  min_terreno_m2 = as.numeric(tapply(terreno, provincia, min)),
+  max_terreno_m2 = as.numeric(tapply(terreno, provincia, max)),
+  construccion_faltante = as.integer(
+    tapply(is.na(muestra$area_construida_m2), provincia, sum)
+  )
+)
+tipos <- table(provincia, muestra$tipo_propiedad)
+resumen
+tipos
+```
+
+## Gráficos por provincia
+
+Usamos diagramas de caja para ver cómo se distribuyen los precios y los tamaños de terreno en cada provincia.
+
+```{r graficos_descriptivos}
+boxplot(precio_dolares ~ provincia, data = muestra, log = "y",
+        col = "lightblue", ylab = "Precio anunciado (USD, eje logarítmico)")
+boxplot(area_terreno_m2 ~ provincia, data = muestra, log = "y",
+        col = "lightpink", ylab = "Área de terreno (m², eje logarítmico)")
+```
+
+# Estrategia metodológica
+
+La media y la mediana describen el precio anunciado en USD. Primero se ajustó un ANOVA de un factor con el precio en USD. Se revisó la normalidad de los residuos con un gráfico Q–Q y con la prueba de Shapiro–Wilk se analizo que tan dispersos estaban los precios entre provincias con la prueba de Fligner–Killeen. Luego se repitió el ANOVA con el logaritmo natural del precio y los mismos anuncios. Se compararon los diagnósticos de ambas escalas para valorar si la transformación redujo el efecto de los precios extremos y las diferencias de dispersión entre provincias. En dólares se comparan medias aritméticas. Con el logaritmo se comparan las medias del logaritmo del precio, que corresponden a medias geométricas al volver a dólares.
+
+Para considerar la heterogeneidad se ajusta una regresión múltiple con provincia, logaritmo del área de terreno y tipo de propiedad. Se toma Guanacaste como referencia. El logaritmo del área permitio modelar una relación proporcional. Se utilizo una prueba $F$ parcial que compara dos modelos sobre las mismas filas. La comparación de modelos mediante `anova(modelo_reducido, modelo_completo)` extiende el uso de la prueba $F$ del material de regresión. Se opto por un $\alpha=0.05$. Luego de esto se probo si los residuos presentan curvatura, dispersión desigual o colas alejadas de la normal y se examinan los casos influyentes. La independencia depende de cómo se recogieron los anuncios y no puede establecerse con los gráficos. Como complemento fuera del material entregado, se calcula una prueba conjunta de Wald con errores estándar robustos HC3, que permite varianzas distintas, con una referencia F aproximada. Se comprueba también cuánto cambia el resultado al retirar temporalmente los cinco registros de mayor influencia y al conservar solo una fila por coincidencia exacta sin ID.
+
+En cada ANOVA $H_0:\mu_{\text{Guanacaste}}=\mu_{\text{Limón}}=\mu_{\text{Puntarenas}}$, donde $\mu$ representa la media del precio en la escala correspondiente. En $H_1$ al menos una media difiere. En la regresión, $H_0:\beta_{\text{Limón}}=\beta_{\text{Puntarenas}}=0$ y $H_1$ plantea que al menos uno de esos coeficientes difiere de cero. La prueba de regresión responde si la provincia aporta información sobre el precio después de considerar el tamaño y el tipo.
+
+La existencia de construcciones se estudia indirectamente con los datos de área construida. Un campo sin reportar puede reflejar falta de información, por lo que completar esos registros con ceros cambiaría el significado del dato. Excluir todos los campos vacíos desde el inicio también puede cambiar la composición de la muestra. Por eso se hace una comparación adicional en el subconjunto con área construida registrada, primero sin esa variable y después incluyéndola. Se utiliza `log1p()` para conservar los ceros registrados. Como verificación adicional se repite esa comparación excluyendo las áreas construidas iguales o mayores que las del terreno. La ubicación específica, habitaciones, baños y parqueos quedan fuera del ajuste. Las diferencias dentro de cada provincia pueden seguir influyendo en los resultados.
+
+# Resultados
+
+## ANOVA con el precio en dólares
+
+Primero se ajustó un ANOVA de un factor con el precio en dólares. Se revisó la normalidad de los residuos y se comparó la dispersión de los precios entre provincias para valorar si convenía aplicar una transformación.
+
+```{r anova_sin_transformar}
+anova_dolares <- aov(precio_dolares ~ provincia, data = muestra)
+summary(anova_dolares)
+
+residuos_dolares <- residuals(anova_dolares)
+qqnorm(residuos_dolares, main = "Gráfico Q-Q: precio en dólares")
+qqline(residuos_dolares)
+shapiro.test(residuos_dolares)
+
+fligner.test(precio_dolares ~ provincia, data = muestra)
+```
+
+## ANOVA con el logaritmo del precio y ajuste por características
+
+Después de revisar el ANOVA con los precios en dólares, comparamos el logaritmo del precio entre provincias y repetimos el diagnóstico. Luego usamos una prueba F para evaluar si la provincia aporta información después de considerar el tamaño del terreno y el tipo de propiedad.
+
+```{r modelos}
+inicial <- aov(log(precio_dolares) ~ provincia, data = muestra)
+
+residuos_log <- residuals(inicial)
+qqnorm(residuos_log, main = "Gráfico Q-Q: logaritmo del precio")
+qqline(residuos_log)
+shapiro.test(residuos_log)
+
+fligner.test(log(precio_dolares) ~ provincia, data = muestra)
+
+reducido <- lm(log(precio_dolares) ~ log(area_terreno_m2) + tipo_propiedad, data = muestra)
+ajustado <- lm(log(precio_dolares) ~ log(area_terreno_m2) + tipo_propiedad +
+                 provincia, data = muestra)
+
+comparar <- function(etapa, reducido, completo) {
+  prueba <- anova(reducido, completo)
+  data.frame(etapa = etapa, n = nobs(completo), gl1 = prueba$Df[2],
+             gl2 = prueba$Res.Df[2], F = prueba$F[2], p = prueba[["Pr(>F)"]][2])
+}
+tabla_inicial <- summary(inicial)[[1]]
+pruebas <- rbind(
+  data.frame(etapa = "ANOVA con logaritmo", n = nobs(inicial), gl1 = tabla_inicial$Df[1],
+             gl2 = tabla_inicial$Df[2], F = tabla_inicial[["F value"]][1],
+             p = tabla_inicial[["Pr(>F)"]][1]),
+  comparar("Ajustado por terreno y tipo", reducido, ajustado))
+summary(inicial)
+anova(reducido, ajustado)
+summary(ajustado)
+```
+
+En dólares, el valor $p$ del ANOVA fue 0,5495. El diagnóstico mostró un fuerte alejamiento de la normalidad de los residuos ($W=0.031$) y diferencias de dispersión entre provincias (Fligner–Killeen, $p=0.0025$), por lo que el resultado en dólares se interpreta con cautela. Con el logaritmo, el estadístico de Shapiro–Wilk subió a $W=0.881$, aunque los residuos todavía se apartaron de la normalidad. La prueba de Fligner–Killeen dio $p=0.3163$, de modo que en esa escala no se detectaron diferencias de dispersión al nivel del 5 %. Esta mejora en los diagnósticos sustenta el uso del logaritmo en el resto del análisis.
+
+## Análisis del área construida
+
+Comparamos los modelos con y sin área construida usando los mismos anuncios. Repetimos la comparación después de apartar los registros con un área construida igual o mayor que la del terreno.
+
+```{r construccion}
+# Comparamos con y sin construcción dentro de cada subconjunto.
+con_dato <- subset(muestra, is.finite(area_construida_m2) & area_construida_m2 >= 0)
+sin_areas_marcadas <- subset(con_dato, area_construida_m2 < area_terreno_m2)
+
+contrastes <- function(modelo, etapa) {
+  nombres <- c("provinciaLimón", "provinciaPuntarenas")
+  coeficientes <- coef(modelo)[nombres]
+  ic <- confint(modelo, parm = nombres)
+  data.frame(etapa = etapa, comparacion = c("Limón / Guanacaste", "Puntarenas / Guanacaste"),
+             razon = unname(exp(coeficientes)), inferior = exp(ic[, 1]),
+             superior = exp(ic[, 2]), row.names = NULL)
+}
+estimaciones <- contrastes(ajustado, "Ajustado por terreno y tipo")
+grupos <- list("Área construida reportada" = con_dato,
+               "Sin áreas construidas marcadas" = sin_areas_marcadas)
+
+for (etapa in names(grupos)) {
+  anuncios <- grupos[[etapa]]
+
+  sin_construccion <- update(reducido, data = anuncios)
+  sin_construccion_provincia <- update(ajustado, data = anuncios)
+  con_construccion <- update(sin_construccion, . ~ . + log1p(area_construida_m2))
+  con_construccion_provincia <- update(con_construccion, . ~ . + provincia)
+
+  pruebas <- rbind(
+    pruebas,
+    comparar(paste(etapa, "sin ajuste por construcción"),
+             sin_construccion, sin_construccion_provincia),
+    comparar(paste(etapa, "con ajuste por construcción"),
+             con_construccion, con_construccion_provincia)
+  )
+  estimaciones <- rbind(
+    estimaciones,
+    contrastes(sin_construccion_provincia, paste(etapa, "sin construcción")),
+    contrastes(con_construccion_provincia, paste(etapa, "con construcción"))
+  )
+}
+pruebas
+estimaciones
+with(muestra, table(provincia, area_reportada = !is.na(area_construida_m2)))
+```
+
+## Revisión de los residuos del modelo
+
+```{r diagnostico, fig.width=8, fig.height=7}
+opciones <- par(mfrow = c(2, 2))
+plot(ajustado, which = c(1, 2, 3, 5))
+par(opciones)
+residuos <- residuals(ajustado)
+shapiro.test(residuos)
+dispersion <- tapply(residuos, muestra$provincia, sd)
+dispersion
+```
+
+## Identificación de anuncios influyentes
+
+```{r observaciones_influyentes}
+distancia_cook <- cooks.distance(ajustado)
+indices <- head(order(distancia_cook, decreasing = TRUE), 5)
+influencia <- muestra[indices, c("consec", "provincia", "precio_dolares", "area_terreno_m2")]
+influencia$cook <- distancia_cook[indices]
+influencia
+```
+
+# Comprobación con errores estándar robustos HC3
+
+```{r sensibilidad}
+# HC3 repondera cada residuo según el apalancamiento de la fila.
+wald_hc3 <- function(modelo, etapa) {
+  X <- model.matrix(modelo)
+  inversa <- solve(crossprod(X))
+  residuos_hc3 <- residuals(modelo) / (1 - hatvalues(modelo))
+  covarianza <- inversa %*% crossprod(X * residuos_hc3) %*% inversa
+  terminos <- grep("^provincia", names(coef(modelo)))
+  coef_provincia <- coef(modelo)[terminos]
+  cov_provincia <- covarianza[terminos, terminos]
+  gl1 <- length(coef_provincia)
+  gl2 <- df.residual(modelo)
+  F <- as.numeric(crossprod(coef_provincia, solve(cov_provincia, coef_provincia))) / gl1
+  p <- pf(F, gl1, gl2, lower.tail = FALSE)
+
+  data.frame(etapa = etapa, n = nobs(modelo), gl1 = gl1, gl2 = gl2, F = F, p = p)
+}
+modelo_construccion <- lm(
+  log(precio_dolares) ~ log(area_terreno_m2) +
+    tipo_propiedad + log1p(area_construida_m2) + provincia,
+  data = con_dato
+)
+
+wald_hc3(
+  modelo_construccion,
+  "Ajuste por terreno, tipo y construcción, HC3"
+)
+
+cook_hc3 <- cooks.distance(ajustado)
+indices_hc3 <- head(order(cook_hc3, decreasing = TRUE), 5)
+sin_influyentes <- muestra[-indices_hc3, ]
+
+columnas_sin_id <- names(muestra) != "consec"
+coincidencias <- duplicated(muestra[columnas_sin_id])
+sin_coincidencias <- muestra[!coincidencias, ]
+
+modelo_sin_influyentes <- lm(formula(ajustado), data = sin_influyentes)
+modelo_sin_coincidencias <- lm(formula(ajustado), data = sin_coincidencias)
+
+robustas <- rbind(
+  wald_hc3(inicial, "ANOVA con logaritmo, HC3"),
+  wald_hc3(ajustado, "Ajustado por terreno y tipo, HC3"),
+  wald_hc3(modelo_sin_influyentes, "Sin cinco casos de mayor influencia, HC3"),
+  wald_hc3(modelo_sin_coincidencias, "Una fila por coincidencia exacta, HC3")
+)
+robustas
+```
+
+# Conclusiones
+
+De los 668 anuncios, se incluyeron 664 en los modelos principales. Los cuatro restantes tenían el área de terreno sin reportar. En esa muestra, la mediana del precio anunciado fue de USD 234.500 en Guanacaste, USD 300.000 en Limón y USD 200.000 en Puntarenas. Los precios extremos elevan las medias, especialmente en Puntarenas, donde se encontró un registro de USD 3.500 millones y varios anuncios con precios entre USD 10 y USD 15 para terrenos de gran tamaño. Se conservaron esos casos porque la base no permite comprobar si hay un error de registro o de unidades. El ANOVA del logaritmo del precio mostró diferencias entre las provincias ($F(2,661)=3.55$, $p=0.0293$). Con HC3, el resultado inicial también quedó por debajo del nivel de significancia ($p=0.0361$). Al comparar propiedades del mismo tipo y tamaño de terreno, la prueba principal dio $F(2,659)=0.97$ y $p=0.3802$. La comprobación robusta dio $p=0.3006$. Por lo tanto, con esta muestra no se encontró evidencia suficiente de diferencias de precio anunciado entre las tres provincias una vez consideradas esas dos características. Los intervalos convencionales del 95 % para las razones Limón/Guanacaste (0,56 a 1,16) y Puntarenas/Guanacaste (0,69 a 1,12) incluyen 1. Se interpretan de forma aproximada por el comportamiento de los residuos, ademas la prueba de Shapiro–Wilk mostró un alejamiento de la normalidad de los residuos ($W=0.765$, $p<0.001$). Los gráficos muestran desviaciones en las colas y la dispersión residual es mayor en Puntarenas. La conclusión principal se mantuvo al retirar temporalmente los cinco anuncios más influyentes ($p_{\mathrm{HC3}}=0.1910$) y al conservar una fila por coincidencia sin el consecutivo ($p_{\mathrm{HC3}}=0.2574$).
+
+El área construida solo se registró en 212 anuncios y el resultado fue más sensible a la selección de este subconjunto. Con los 212 casos, el valor $p$ ajustado por terreno, tipo y construcción fue 0,0551. Al conservar únicamente los 100 casos con área construida menor que la del terreno, fue 0,0201. En esos mismos 100 casos la prueba ya daba $p=0.0341$ antes de incluir el área construida. Por ello, el cambio al filtrar los registros no puede atribuirse solamente al ajuste por construcción. Los resultados de este subconjunto son exploratorios y corresponden a anuncios con características reportadas específicas. El estudio describe precios anunciados en la muestra disponible. La selección de los anuncios, la posibilidad de publicaciones repetidas y las diferencias de ubicación dentro de cada provincia limitan la generalización. La evidencia se refiere a asociaciones entre las variables registradas y el precio anunciado.
